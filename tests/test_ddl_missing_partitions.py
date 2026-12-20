@@ -187,6 +187,72 @@ def test_create_partitions_route_needs_tables(client):
     assert r.status_code == 400
 
 
+def test_create_from_failed_leaves_finds_root(monkeypatch):
+    """Упавшие строки запуска — сами партиции: корень ищем в источнике."""
+    conns = _patch(monkeypatch, _tree("p1", "p2"), _tree("p1"),
+                   {"p2": "CREATE p2"})
+    asked = []
+    monkeypatch.setattr(
+        ddl, "fetch_partition_roots",
+        lambda conn, tables: asked.append((conn, tables)) or [ROOT])
+
+    res = ddl.create_missing_partitions(
+        1, 2, [{"schema": ROOT[0], "table": "p2"}], from_leaves=True)
+
+    assert asked == [(conns[1], [(ROOT[0], "p2")])]
+    assert conns[2].log == ["CREATE p2"]
+    assert [(r["table"], r["ok"]) for r in res["results"]] == [("p2", True)]
+
+
+def test_create_from_failed_leaves_creates_lost_root_first(monkeypatch):
+    conns = _patch(monkeypatch, _tree("p1"), {}, {"p1": "CREATE p1"})
+    monkeypatch.setattr(ddl, "fetch_partition_roots", lambda c, t: [ROOT])
+    monkeypatch.setattr(ddl, "_ensure_schema", lambda cur, schema: None)
+    monkeypatch.setattr(
+        ddl, "fetch_object_ddl",
+        lambda conn, s, t, with_partitions=True: {
+            "kind": "partitioned",
+            "statements": ["CREATE root %s" % with_partitions]})
+
+    ddl.create_missing_partitions(
+        1, 2, [{"schema": ROOT[0], "table": "p1"}], from_leaves=True)
+
+    assert conns[2].log == ["CREATE root False", "CREATE p1"]
+
+
+def test_create_partitions_route_by_failed_job(client, monkeypatch):
+    """Кнопка в карточке запуска: берутся его упавшие строки без карты."""
+    from db import sqlite_cursor
+    from job_manager import create_job, get_job_items
+
+    seen = []
+
+    def fake_create(src, dst, tables, **kw):
+        seen.append((src, dst, tables, kw))
+        return {"results": [], "remaining": 0}
+
+    monkeypatch.setattr(ddl, "create_missing_partitions", fake_create)
+
+    job_id = create_job("gpcopy", 1, {
+        "source_connection_id": 1, "dest_connection_id": 2,
+        "targets": {"s.mapped": "s.other"},
+        "tables": [{"schema": "s", "table": t}
+                   for t in ("bal_202610", "bal_202611", "mapped")]})
+
+    with sqlite_cursor(commit=True) as cur:
+        for item in get_job_items(job_id):
+            cur.execute("UPDATE job_items SET status = ? WHERE id = ?",
+                        ("done" if item["table_name"] == "bal_202611"
+                         else "failed", item["id"]))
+
+    r = client.post("/api/gpcopy/create-partitions",
+                    json={"job_id": job_id, "limit": 20, "offset": 0})
+
+    assert r.status_code == 200, r.get_json()
+    assert seen == [(1, 2, [{"schema": "s", "table": "bal_202610"}],
+                     {"limit": 20, "offset": 0, "from_leaves": True})]
+
+
 # ------------------------------------------------- другая нарезка партиций
 
 from modules.ddl_check import (  # noqa: E402

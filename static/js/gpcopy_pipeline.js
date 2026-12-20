@@ -3232,6 +3232,14 @@
             };
         });
 
+        box.querySelectorAll("button[data-run-parts]").forEach(function (btn) {
+            btn.onclick = function (ev) {
+                ev.stopPropagation();
+                btn.disabled = true;
+                runPartsStart(parseInt(btn.getAttribute("data-run-parts"), 10));
+            };
+        });
+
         box.querySelectorAll("button[data-run-continue]").forEach(function (btn) {
             btn.onclick = function (ev) {
                 ev.stopPropagation();
@@ -3551,6 +3559,69 @@
         return '<span class="gpp-key-badge ' + b[0] + '">' + esc(b[1]) + "</span>";
     }
 
+    // упавший запуск: в приёмнике нет партиций — создать их прямо отсюда.
+    // Ход и итог лежат в runParts: карточка перерисовывается на опросе
+    var runParts = {};   // id задачи -> { busy, text, bad }
+
+    function runPartsHtml(j, items) {
+        var p = runParts[j.id];
+        var noRel = items.some(function (it) {
+            return it.status === "failed" &&
+                /relation .* does not exist/i.test(
+                    String(it.message || it.error_message || ""));
+        });
+
+        if (j.status !== "failed" || !(noRel || p) ||
+                (j.job_type !== "gpcopy" &&
+                 j.job_type !== "gpcopy_partition_diff")) {
+            return "";
+        }
+
+        return '<div style="margin: 6px 0 10px; display: flex; gap: 8px;' +
+            ' align-items: center; flex-wrap: wrap;">' +
+            '<button class="gpp-btn sm" data-run-parts="' + j.id + '"' +
+            (p && p.busy ? " disabled" : "") + ">" +
+            "🧱 Создать недостающие партиции</button>" +
+            '<span class="cols"' +
+            (p && p.bad ? ' style="color: var(--crit);"' : "") + ">" +
+            esc(p ? p.text : "в приёмнике нет таблиц из этого запуска — " +
+                "создам по структуре источника, без данных") +
+            "</span></div>";
+    }
+
+    function runPartsStart(id) {
+        var show = function (p) { runParts[id] = p; loadRuns(); };
+
+        show({ busy: true, text: "Создаю партиции…" });
+
+        createMissingParts(null, function (acc) {
+            show({ busy: true, text: "Создаю партиции… создано " +
+                fmtN(acc.created) +
+                (acc.failed ? ", ошибок " + fmtN(acc.failed) : "") });
+        }, id).then(function (d) {
+            var bad = d.results.filter(function (r) { return !r.ok; })[0];
+            var text = d.created ? "Создано партиций: " + fmtN(d.created) + ". " : "";
+
+            if (!d.ok) {
+                text += d.message || "Не удалось создать партиции";
+            } else if (bad) {
+                text += "Ошибок: " + fmtN(d.failed) + ". " + bad.schema + "." +
+                    bad.table + ": " + bad.error +
+                    (/would overlap/i.test(bad.error)
+                        ? " — партиции в приёмнике нарезаны иначе, нужен " +
+                          "полный перенос со стратегией «Пересоздать»" : "");
+            } else if (d.created) {
+                text += "Теперь нажми «Продолжить с места остановки»";
+            } else {
+                text = "Недостающих партиций не найдено";
+            }
+
+            show({ text: text, bad: !d.ok || !!bad });
+        }).catch(function (e) {
+            show({ text: "Не удалось создать партиции: " + e, bad: true });
+        });
+    }
+
     function drawerHtml(j, st) {
         var s = (st && st.summary) || {};
         var items = ((st && st.items) || []).slice();
@@ -3650,6 +3721,7 @@
                 "</div>";
         }
 
+        html += runPartsHtml(j, items);
         html += gppLockRunHtml(j);
 
         if (j.error_message) {
@@ -3838,9 +3910,10 @@
     // сервера, поэтому offset = сколько уже упало.
     var PARTS_CHUNK = 20;
 
-    function createMissingParts(roots, onProgress) {
+    // jobId — вместо списка корней: сервер возьмёт упавшие строки запуска
+    function createMissingParts(roots, onProgress, jobId) {
         var acc = { ok: true, results: [], created: 0, failed: 0 };
-        var body = {
+        var body = jobId ? { job_id: jobId, limit: PARTS_CHUNK } : {
             source_connection_id: srcId(),
             dest_connection_id: dstId(),
             tables: roots.map(function (r) {

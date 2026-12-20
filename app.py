@@ -595,9 +595,33 @@ def api_gpcopy_create_tables():
 
 @app.route("/api/gpcopy/create-partitions", methods=["POST"])
 def api_gpcopy_create_partitions():
-    """Досоздать в приёмнике партиции, которых не хватает до источника."""
+    """
+    Досоздать в приёмнике партиции, которых не хватает до источника.
+    С job_id — по упавшим строкам запуска: там сами партиции, не корни.
+    """
     data = request.get_json(silent=True) or {}
     tables = data.get("tables") or []
+    job_id = data.get("job_id")
+
+    if job_id:
+        from modules.sync_targets import is_mapped
+
+        job = get_job(int(job_id))
+
+        if not job or not job_in_scope(job):
+            return jsonify({"ok": False, "message": "Задача не найдена"}), 404
+
+        config = _json.loads(job.get("config_json") or "{}")
+        targets = config.get("targets") or {}
+        data["source_connection_id"] = config.get("source_connection_id")
+        data["dest_connection_id"] = config.get("dest_connection_id")
+        # таблицы, которые грузятся в другую таблицу, готовятся отдельно
+        tables = [
+            {"schema": i["schema_name"], "table": i["table_name"]}
+            for i in get_job_items(int(job_id))
+            if i["status"] == "failed"
+            and not is_mapped(targets, i["schema_name"], i["table_name"])
+        ]
 
     if (not data.get("source_connection_id")
             or not data.get("dest_connection_id") or not tables):
@@ -610,7 +634,8 @@ def api_gpcopy_create_partitions():
         res = create_missing_partitions(
             data["source_connection_id"], data["dest_connection_id"], tables,
             limit=int(data.get("limit") or 0),
-            offset=int(data.get("offset") or 0))
+            offset=int(data.get("offset") or 0),
+            **({"from_leaves": True} if job_id else {}))
         results = res["results"]
         return jsonify({
             "ok": True,

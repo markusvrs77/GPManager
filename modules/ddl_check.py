@@ -925,6 +925,40 @@ def fetch_partition_trees(conn, roots):
     return out
 
 
+_PART_ROOTS_SQL = """
+    WITH RECURSIVE up AS (
+        SELECT c.oid AS start_oid, c.oid AS cur_oid
+        FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE (n.nspname, c.relname) IN %s
+        UNION ALL
+        SELECT up.start_oid, i.inhparent
+        FROM up
+        JOIN pg_inherits i ON i.inhrelid = up.cur_oid
+    )
+    SELECT DISTINCT n.nspname, c.relname
+    FROM up
+    LEFT JOIN pg_inherits i ON i.inhrelid = up.cur_oid
+    JOIN pg_class c ON c.oid = up.cur_oid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE i.inhrelid IS NULL
+    ORDER BY 1, 2
+"""
+
+
+def fetch_partition_roots(conn, tables):
+    """
+    Корни для вперемешку заданных партиций и таблиц: партиция -> её
+    корень, обычная таблица -> она сама. -> [(schema, table)] без повторов
+    """
+    if not tables:
+        return []
+
+    with conn.cursor() as cur:
+        cur.execute(_PART_ROOTS_SQL, (tuple(tables),))
+        return [(r[0], r[1]) for r in cur.fetchall()]
+
+
 def missing_partitions(src_trees, dst_trees):
     """
     Чистая функция: партиции источника, которых нет в приёмнике.
@@ -1126,8 +1160,34 @@ def _partition_ddl(cur, schema, table):
     )
 
 
+def _create_missing_roots(src_conn, dst_conn, src_trees, dst_trees):
+    """
+    Корень секционированной таблицы, которого нет в приёмнике: создаётся
+    без партиций, их досоздаёт вызывающий. Дополняет dst_trees.
+    """
+    for root, nodes in src_trees.items():
+        if dst_trees.get(root) or len(nodes) < 2:
+            continue
+
+        try:
+            ddl = fetch_object_ddl(src_conn, root[0], root[1],
+                                   with_partitions=False)
+
+            with dst_conn.cursor() as cur:
+                _ensure_schema(cur, root[0])
+
+                for sql_text in ddl["statements"]:
+                    cur.execute(sql_text)
+        except Exception as e:
+            raise ValueError("В приёмнике нет корневой таблицы {}.{}, создать "
+                             "её не удалось: {}".format(
+                                 root[0], root[1], str(e)[:400]))
+
+        dst_trees[root] = [(root[0], root[1], 0)]
+
+
 def create_missing_partitions(source_connection_id, dest_connection_id,
-                              tables, limit=0, offset=0):
+                              tables, limit=0, offset=0, from_leaves=False):
     """
     Досоздать в приёмнике партиции, которые есть в источнике. tables —
     корни [{schema, table}]; чего не хватает, считается здесь заново.
@@ -1137,6 +1197,10 @@ def create_missing_partitions(source_connection_id, dest_connection_id,
     любого HTTP-запроса, поэтому работа идёт порциями: limit штук за
     вызов (0 — все), offset — сколько первых недостающих пропустить
     (это уже упавшие в прошлых порциях: они остаются в начале списка).
+
+    from_leaves — в tables могут быть сами партиции (упавшие в запуске
+    gpcopy): корни находятся по каталогу источника, а корень, которого в
+    приёмнике нет, создаётся.
     -> {"results": [{schema, table, root, ok, error}], "remaining": N}
     """
     src_cfg = get_connection_by_id(int(source_connection_id))
@@ -1160,8 +1224,16 @@ def create_missing_partitions(source_connection_id, dest_connection_id,
     remaining = 0
 
     try:
-        missing = missing_partitions(fetch_partition_trees(src_conn, roots),
-                                     fetch_partition_trees(dst_conn, roots))
+        if from_leaves:
+            roots = fetch_partition_roots(src_conn, roots)
+
+        src_trees = fetch_partition_trees(src_conn, roots)
+        dst_trees = fetch_partition_trees(dst_conn, roots)
+
+        if from_leaves:
+            _create_missing_roots(src_conn, dst_conn, src_trees, dst_trees)
+
+        missing = missing_partitions(src_trees, dst_trees)
         todo = [(root, p) for root in roots for p in missing.get(root, [])]
         todo = todo[max(int(offset or 0), 0):]
 
