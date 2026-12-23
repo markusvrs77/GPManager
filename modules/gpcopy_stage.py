@@ -22,6 +22,8 @@ SELECT ... FROM каждой промежуточной. Строки по па�
 схеме STAGE_SCHEMA и в целях из карты.
 """
 
+import json
+
 STAGE_SCHEMA = "opsentri_gpcopy_stage"
 
 
@@ -289,10 +291,12 @@ def stale_stage_tables(names, is_active, current_job_id=None):
     return stale
 
 
-def sweep_stale_stages(dst_conn, is_active, current_job_id=None):
+def sweep_stale_stages(dst_conn, is_active, current_job_id=None, busy=None):
     """
     Удалить в STAGE_SCHEMA промежуточные таблицы завершённых задач —
     на случай, если процесс приложения убили между копированием и уборкой.
+    busy — имена, которые держат другие задачи (идущая дозагрузка
+    работает с таблицами исходной, уже завершённой задачи): не трогаем.
     -> сколько удалено. Ошибки уборки задачу не останавливают.
     """
     with dst_conn.cursor() as cur:
@@ -310,6 +314,9 @@ def sweep_stale_stages(dst_conn, is_active, current_job_id=None):
     dropped = 0
 
     for name in stale_stage_tables(names, is_active, current_job_id):
+        if busy and name in busy:
+            continue
+
         try:
             with dst_conn.cursor() as cur:
                 cur.execute("DROP TABLE IF EXISTS {}.{}".format(
@@ -323,6 +330,101 @@ def sweep_stale_stages(dst_conn, is_active, current_job_id=None):
             dropped))
 
     return dropped
+
+
+ACTIVE_STATUSES = ("queued", "pending", "running", "stopping")
+
+
+def stage_names_in_config(config):
+    """Имена промежуточных таблиц из планов задачи. Чистая функция."""
+    names = set()
+
+    for key in ("stage_merges", "stage_kept", "stage_resume"):
+        for merge in (config or {}).get(key) or []:
+            for schema, table in merge.get("stages") or []:
+                if schema == STAGE_SCHEMA:
+                    names.add(table)
+
+    return names
+
+
+def busy_stage_names(jobs, exclude_id):
+    """
+    Промежуточные таблицы, которые держат другие задачи: идущие (их
+    план) и сохранившие скопированное для дозагрузки (stage_kept).
+    Дозагрузка работает с таблицами исходной задачи (j<исходная>_N),
+    поэтому смотрим планы, а не номер в имени. jobs — [{"id", "status",
+    "config_json"}]. Чистая функция.
+    """
+    busy = set()
+
+    for job in jobs or []:
+        if int(job.get("id")) == int(exclude_id):
+            continue
+
+        try:
+            config = json.loads(job.get("config_json") or "{}")
+        except Exception:
+            continue
+
+        if job.get("status") in ACTIVE_STATUSES:
+            busy |= stage_names_in_config(config)
+        elif config.get("stage_kept"):
+            busy |= stage_names_in_config({"stage_kept":
+                                           config["stage_kept"]})
+
+    return busy
+
+
+def job_stage_tables(existing, job_id, own, busy):
+    """
+    Какие таблицы схемы промежуточных удалить по «Удалить промежуточные»
+    задачи job_id: с её номером в имени (j<job_id>_N) и из её планов
+    (own), кроме занятых другими задачами (busy). Чистая функция.
+    """
+    import re
+
+    pattern = re.compile(r"^j{}_\d+$".format(int(job_id)))
+
+    return sorted(
+        name for name in existing
+        if (pattern.match(name) or name in own) and name not in busy
+    )
+
+
+def list_stage_tables(dst_conn):
+    """Таблицы схемы промежуточных в приёмнике."""
+    with dst_conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT c.relname
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = %s AND c.relkind IN ('r', 'p')
+            """,
+            (STAGE_SCHEMA,),
+        )
+        return [r[0] for r in cur.fetchall()]
+
+
+def drop_tables(dst_conn, names):
+    """
+    Удалить таблицы схемы промежуточных (соединение в autocommit).
+    -> (сколько удалено, [ошибки]).
+    """
+    dropped, errors = 0, []
+
+    for name in names:
+        try:
+            with dst_conn.cursor() as cur:
+                cur.execute("DROP TABLE IF EXISTS {}.{}".format(
+                    quote_ident(STAGE_SCHEMA), quote_ident(name)))
+            dropped += 1
+        except Exception as e:
+            errors.append("{}: {}".format(
+                name, (str(e).splitlines() or [""])[0][:200]))
+
+    return dropped, errors
 
 
 def _stage_columns(cur, schema, table):

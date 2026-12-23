@@ -3314,9 +3314,10 @@
                             loadRuns();
                         });
                 };
-                var question = "Удалить сохранённые промежуточные таблицы " +
-                    "задачи #" + id + "? Скопированное пропадёт, дозагрузить " +
-                    "упавшие будет нельзя — только перезапуск целиком.";
+                var question = "Удалить промежуточные таблицы задачи #" + id +
+                    " в приёмнике (схема opsentri_gpcopy_stage)? Скопированное " +
+                    "в них пропадёт, дозагрузить упавшие будет нельзя — " +
+                    "только перезапуск целиком.";
                 if (window.gpConfirm) {
                     window.gpConfirm(question)
                         .then(function (yes) { if (yes) { doDrop(); } });
@@ -3707,6 +3708,14 @@
                 "</span></div>";
         }
 
+        // промежуточные таблицы завершённой задачи (сохранённые для
+        // дозагрузки или брошенные) занимают место в приёмнике
+        var dropStagesBtn = ((j.stage_kept || j.stage_used) &&
+                ["failed", "cancelled", "interrupted"].indexOf(j.status) >= 0)
+            ? '<button class="gpp-btn sm" data-run-drop-stages="' +
+              j.id + '">\ud83d\uddd1 Удалить промежуточные</button>'
+            : "";
+
         if (j.status === "failed" &&
                 (j.job_type === "gpcopy" ||
                  j.job_type === "gpcopy_partition_diff")) {
@@ -3714,11 +3723,12 @@
                 ' flex-wrap: wrap;">' +
                 '<button class="gpp-btn sm" data-run-retry="' + j.id + '">' +
                 "⟳ Дозагрузить упавшие</button>" +
-                (j.stage_kept
-                    ? '<button class="gpp-btn sm" data-run-drop-stages="' +
-                      j.id + '">\ud83d\uddd1 Удалить промежуточные</button>'
-                    : "") +
+                dropStagesBtn +
                 "</div>";
+        } else if (dropStagesBtn && (j.job_type === "gpcopy" ||
+                 j.job_type === "gpcopy_partition_diff")) {
+            html += '<div style="margin: 6px 0 10px; display: flex; gap: 8px;' +
+                ' flex-wrap: wrap;">' + dropStagesBtn + "</div>";
         }
 
         html += runPartsHtml(j, items);

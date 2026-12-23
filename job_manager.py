@@ -764,6 +764,24 @@ def list_unfinished_jobs():
         return [dict(row) for row in cur.fetchall()]
 
 
+def list_stage_holder_jobs():
+    """
+    Задачи, которые могут держать промежуточные таблицы gpcopy: идущие
+    и сохранившие скопированное для дозагрузки (stage_kept).
+    """
+    with sqlite_cursor() as cur:
+        cur.execute(
+            """
+            SELECT id, status, config_json
+            FROM jobs
+            WHERE status IN ('queued', 'pending', 'running', 'stopping')
+               OR config_json LIKE '%"stage_kept"%'
+            ORDER BY id
+            """
+        )
+        return [dict(row) for row in cur.fetchall()]
+
+
 def mark_interrupted_jobs_on_startup(exclude_ids=None):
     """
     При старте приложения переводит зависшие jobs в interrupted.

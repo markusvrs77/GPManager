@@ -29,6 +29,7 @@ try:
         set_item_parts,
         set_job_runtime,
         list_unfinished_jobs,
+        list_stage_holder_jobs,
         update_job_config,
         is_stop_requested,
         clear_stop_flag,
@@ -51,6 +52,7 @@ except ImportError:
         set_item_parts,
         set_job_runtime,
         list_unfinished_jobs,
+        list_stage_holder_jobs,
         update_job_config,
         is_stop_requested,
         clear_stop_flag,
@@ -1623,10 +1625,13 @@ def create_job_stages(job_id, merges, source_connection, dest_connection):
         dst_conn.autocommit = True
 
         # остатки задач, чей процесс убили между копированием и
-        # уборкой: идущие задачи (и эту) не трогаем
+        # уборкой: идущие задачи (и эту) не трогаем, как и таблицы,
+        # с которыми работает идущая дозагрузка (они j<исходная>_N)
         try:
             gpcopy_stage.sweep_stale_stages(
-                dst_conn, _job_is_active, current_job_id=int(job_id))
+                dst_conn, _job_is_active, current_job_id=int(job_id),
+                busy=gpcopy_stage.busy_stage_names(
+                    list_stage_holder_jobs(), job_id))
         except Exception as e:
             print("[gpcopy_stage] уборка остатков не удалась: {}".format(e))
 
@@ -1878,6 +1883,44 @@ def drop_kept_stages(config):
 
     config.pop("stage_kept", None)
     return len(kept)
+
+
+def drop_job_stage_tables(job_id, config, holder_jobs):
+    """
+    «Удалить промежуточные» у завершённой задачи: в приёмнике удаляются
+    её промежуточные таблицы (по номеру в имени и по её планам), кроме
+    тех, что держат другие задачи (holder_jobs — идущие и сохранившие
+    скопированное). Планы перелива из config убираются.
+    -> (удалено, пропущено как занятые другими задачами, [ошибки]).
+    """
+    try:
+        from modules import gpcopy_stage
+    except ImportError:
+        import gpcopy_stage
+
+    own = gpcopy_stage.stage_names_in_config(config)
+    busy = gpcopy_stage.busy_stage_names(holder_jobs, job_id)
+
+    dest_cfg = get_connection_by_id(int(
+        config.get("dest_connection_id")
+        or config.get("destination_connection_id")))
+    conn = open_psycopg2_connection_by_cfg(dest_cfg)
+
+    try:
+        conn.autocommit = True
+        existing = gpcopy_stage.list_stage_tables(conn)
+        names = gpcopy_stage.job_stage_tables(existing, job_id, own, busy)
+        skipped = len(gpcopy_stage.job_stage_tables(
+            existing, job_id, own, set())) - len(names)
+        dropped, errors = gpcopy_stage.drop_tables(conn, names)
+    finally:
+        conn.close()
+
+    if not errors:
+        for key in ("stage_kept", "stage_merges", "stage_resume"):
+            config.pop(key, None)
+
+    return dropped, skipped, errors
 
 
 def keep_stages_after_failure(config, stdout_data):

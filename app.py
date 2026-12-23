@@ -33,6 +33,7 @@ from job_manager import (
     get_job_items,
     get_latest_job,
     list_recent_jobs,
+    list_stage_holder_jobs,
     mark_interrupted_jobs_on_startup,
     close_orphan_items,
     request_stop_job,
@@ -64,7 +65,7 @@ from modules.gpcopy import (
     build_retry_config,
     build_stage_resume_config,
     create_continue_job,
-    drop_kept_stages,
+    drop_job_stage_tables,
     clear_window_in_dest,
     get_date_columns_for_table,
     get_gpcopy_date_columns,
@@ -1171,27 +1172,47 @@ def api_sync_lock_settings():
 
 @app.route("/api/gpcopy/jobs/<int:job_id>/drop-stages", methods=["POST"])
 def api_gpcopy_drop_stages(job_id):
-    """«Удалить промежуточные»: отказаться от дозагрузки упавшей задачи."""
+    """
+    «Удалить промежуточные»: у завершённой задачи удалить в приёмнике её
+    промежуточные таблицы (сохранённые для дозагрузки и брошенные). Таблицы,
+    которые держат другие задачи (идущая дозагрузка), не трогаются.
+    """
     job = get_job(job_id)
 
     if not job or not job_in_scope(job):
         return jsonify({"ok": False, "message": "Задача не найдена"}), 404
 
+    if job.get("status") in ("queued", "pending", "running", "stopping"):
+        return jsonify({"ok": False, "message":
+                        "Задача ещё идёт — её промежуточные таблицы нужны ей. "
+                        "Останови её или дождись конца"}), 409
+
     config = _json.loads(job.get("config_json") or "{}")
 
-    if not config.get("stage_kept"):
-        return jsonify({"ok": False,
-                        "message": "Сохранённых промежуточных таблиц нет"}), 400
-
     try:
-        count = drop_kept_stages(config)
+        dropped, skipped, errors = drop_job_stage_tables(
+            job_id, config, list_stage_holder_jobs())
     except Exception as e:
         return jsonify({"ok": False, "message": str(e)[:2000]}), 500
 
+    if errors:
+        return jsonify({"ok": False, "message":
+                        "Удалено {}, не удалось {}: {}".format(
+                            dropped, len(errors), "; ".join(errors[:3]))}), 500
+
     update_job_config(job_id, config)
 
-    return jsonify({"ok": True, "message":
-                    "Промежуточные таблицы удалены ({} целей)".format(count)})
+    if dropped:
+        message = "Удалено промежуточных таблиц: {}".format(dropped)
+    else:
+        message = "Промежуточных таблиц этой задачи в приёмнике нет"
+
+    if skipped:
+        message += ("; {} не тронуто — их держит дозагрузка, удаляй "
+                    "из её карточки".format(skipped))
+
+    return jsonify({"ok": True, "dropped": dropped, "skipped": skipped,
+                    "message": message})
 
 
 @app.route("/api/jobs/<int:job_id>/status")
@@ -1471,6 +1492,13 @@ def api_jobs_recent():
 
         # сохранённые промежуточные таблицы (дозагрузка или удаление)
         j["stage_kept"] = len(cfg.get("stage_kept") or [])
+
+        # задача грузила через промежуточные таблицы — у завершённой
+        # их можно удалить, если они остались в приёмнике
+        j["stage_used"] = bool(
+            cfg.get("stage_kept") or cfg.get("stage_merges")
+            or cfg.get("stage_resume") or cfg.get("targets")
+            or cfg.get("common_columns"))
 
         # «Продолжить»: чем продолжена и в каком режиме шла задача
         j["continued_by"] = cfg.get("continued_by")

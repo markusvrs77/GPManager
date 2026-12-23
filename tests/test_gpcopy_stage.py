@@ -181,3 +181,45 @@ def test_sweep_drops_stale_stages_in_stage_schema_only():
     assert dropped == 1
     drops = [s for s in conn.log if s.startswith("DROP")]
     assert drops == ['DROP TABLE IF EXISTS "opsentri_gpcopy_stage"."j10_00001"']
+
+
+def test_sweep_spares_tables_of_running_retry():
+    # j10 завершена, но её таблицы держит идущая дозагрузка (своя задача)
+    conn = _SweepConn()
+
+    dropped = st.sweep_stale_stages(conn, lambda job: job == 11,
+                                    current_job_id=12, busy={"j10_00001"})
+
+    assert dropped == 0
+    assert not [s for s in conn.log if s.startswith("DROP")]
+
+
+def test_new_job_sweep_gets_tables_of_running_retry(monkeypatch):
+    import json
+    import modules.gpcopy as gp
+
+    seen = {}
+
+    class _Pg:
+        autocommit = False
+
+        def set_session(self, **kw):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(gp, "open_psycopg2_connection_by_cfg",
+                        lambda cfg: _Pg())
+    monkeypatch.setattr(gp, "list_stage_holder_jobs", lambda: [
+        {"id": 50, "status": "running", "config_json": json.dumps(
+            {"stage_merges": [{"stages": [
+                ["opsentri_gpcopy_stage", "j10_00001"]]}]})}])
+    monkeypatch.setattr(st, "sweep_stale_stages",
+                        lambda conn, is_active, current_job_id=None,
+                        busy=None: seen.update(busy=busy) or 0)
+    monkeypatch.setattr(st, "create_stages", lambda s, d, merges: None)
+
+    gp.create_job_stages(12, [], {}, {})
+
+    assert seen["busy"] == {"j10_00001"}

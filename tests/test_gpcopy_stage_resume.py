@@ -224,28 +224,128 @@ def test_prepare_resume_fails_if_stages_are_gone(monkeypatch):
 
 # ------------------------------------------------------------ отказ
 
-def test_drop_stages_button(client, monkeypatch):
+def _fake_dest(monkeypatch, existing):
+    """Приёмник: в схеме промежуточных лежат existing; удалённое — в список."""
     dropped = []
-    monkeypatch.setattr(gp, "finish_stage_merges",
-                        lambda config, apply, merges=None:
-                        dropped.append(list(merges)) or {})
+    monkeypatch.setattr(gp, "get_connection_by_id", lambda i: CONN)
+    monkeypatch.setattr(gp, "open_psycopg2_connection_by_cfg",
+                        lambda cfg: _FakePg())
+    monkeypatch.setattr(st, "list_stage_tables", lambda conn: list(existing))
+    monkeypatch.setattr(st, "drop_tables",
+                        lambda conn, names: (dropped.extend(names)
+                                             or (len(names), [])))
+    return dropped
 
+
+def _set_status(job_id, status):
+    from job_manager import update_job_status
+
+    update_job_status(job_id, status)
+
+
+def _kept(*names):
+    # таблицы исходной задачи (дозагрузка держит j<исходная>_N); имена
+    # свои у каждого теста — база задач общая на файл
+    return [{"item": ["s", "a"], "target": ["arch", "a_copy"],
+             "stages": [["opsentri_gpcopy_stage", n] for n in names]}]
+
+
+def test_drop_stages_button(client, monkeypatch):
     job_id = create_job("gpcopy", 1, {
         "source_connection_id": 1, "dest_connection_id": 2,
         "tables": [{"schema": "s", "table": "a"}],
-        "stage_kept": [_merge()]})
+        "stage_kept": _kept("j88001_00001", "j88001_00002")})
+    _set_status(job_id, "failed")
+    dropped = _fake_dest(monkeypatch, [
+        "j88001_00001", "j88001_00002", "j99999_00001", "other"])
 
     r = client.post("/api/gpcopy/jobs/{}/drop-stages".format(job_id))
 
     assert r.get_json()["ok"] is True
-    assert dropped == [[_merge()]]
+    assert dropped == ["j88001_00001", "j88001_00002"]
     assert "stage_kept" not in json.loads(get_job(job_id)["config_json"])
 
 
-def test_drop_stages_without_kept_is_rejected(client):
+def test_drop_stages_cleans_abandoned_tables_without_kept(client, monkeypatch):
+    # прервана посреди копирования: плана сохранения нет, таблицы остались
     job_id = create_job("gpcopy", 1, {"source_connection_id": 1,
-                                      "dest_connection_id": 2})
+                                      "dest_connection_id": 2,
+                                      "stage_merges": _kept("j88002_00001")})
+    _set_status(job_id, "interrupted")
+    mine = "j{}_00007".format(job_id)
+    dropped = _fake_dest(monkeypatch, [mine, "j88002_00001", "j99999_00001"])
 
     r = client.post("/api/gpcopy/jobs/{}/drop-stages".format(job_id))
 
-    assert r.status_code == 400
+    assert r.get_json()["ok"] is True
+    assert sorted(dropped) == sorted({mine, "j88002_00001"})
+    assert "stage_merges" not in json.loads(get_job(job_id)["config_json"])
+
+
+def test_drop_stages_spares_tables_held_by_retry(client, monkeypatch):
+    # дозагрузка (своя задача) держит таблицы исходной j<исходная>_N
+    job_id = create_job("gpcopy", 1, {"source_connection_id": 1,
+                                      "dest_connection_id": 2})
+    _set_status(job_id, "failed")
+    held = "j{}_00002".format(job_id)
+    free = "j{}_00001".format(job_id)
+    holder = create_job("gpcopy", 1, {"stage_merges": [{
+        "stages": [["opsentri_gpcopy_stage", held]]}]})
+    _set_status(holder, "running")
+    dropped = _fake_dest(monkeypatch, [free, held])
+
+    try:
+        r = client.post("/api/gpcopy/jobs/{}/drop-stages".format(job_id))
+    finally:
+        _set_status(holder, "done")
+
+    body = r.get_json()
+    assert body["ok"] is True and body["skipped"] == 1
+    assert dropped == [free]
+
+
+def test_drop_stages_refused_while_job_runs(client, monkeypatch):
+    job_id = create_job("gpcopy", 1, {"source_connection_id": 1,
+                                      "dest_connection_id": 2})
+    _set_status(job_id, "running")
+    dropped = _fake_dest(monkeypatch, ["j{}_00001".format(job_id)])
+
+    try:
+        r = client.post("/api/gpcopy/jobs/{}/drop-stages".format(job_id))
+    finally:
+        _set_status(job_id, "done")
+
+    assert r.status_code == 409
+    assert dropped == []
+
+
+def test_drop_stages_nothing_left(client, monkeypatch):
+    job_id = create_job("gpcopy", 1, {"source_connection_id": 1,
+                                      "dest_connection_id": 2})
+    _set_status(job_id, "failed")
+    _fake_dest(monkeypatch, ["other"])
+
+    r = client.post("/api/gpcopy/jobs/{}/drop-stages".format(job_id))
+
+    assert r.get_json()["ok"] is True
+    assert "нет" in r.get_json()["message"]
+
+
+def test_job_stage_tables_pure():
+    assert st.job_stage_tables(
+        ["j7_00001", "j7_00002", "j70_00001", "j1_00003", "x"],
+        7, own={"j1_00003"}, busy={"j7_00002"}) == ["j1_00003", "j7_00001"]
+
+
+def test_busy_stage_names_pure():
+    jobs = [
+        {"id": 5, "status": "running", "config_json": json.dumps(
+            {"stage_resume": [{"stages": [["opsentri_gpcopy_stage", "j1_1"]]}]})},
+        {"id": 6, "status": "failed", "config_json": json.dumps(
+            {"stage_kept": [{"stages": [["opsentri_gpcopy_stage", "j1_2"]]}],
+             "stage_merges": [{"stages": [["opsentri_gpcopy_stage", "j1_9"]]}]})},
+        {"id": 7, "status": "running", "config_json": json.dumps(
+            {"stage_merges": [{"stages": [["opsentri_gpcopy_stage", "j7_1"]]}]})},
+    ]
+
+    assert st.busy_stage_names(jobs, exclude_id=7) == {"j1_1", "j1_2"}
